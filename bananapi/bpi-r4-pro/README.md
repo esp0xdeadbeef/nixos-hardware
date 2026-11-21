@@ -3,9 +3,12 @@
 NixOS support for the [Banana Pi BPI-R4 Pro](https://www.banana-pi.org/) router
 board, built around the MediaTek MT7988A SoC (4× Cortex-A73, aarch64).
 
-> **This lives in the `esp0xdeadbeef/nixos-hardware` fork** because upstream
-> nixos-hardware has no MT7988/BPI-R4 Pro support yet. Once it does, the module
-> can be proposed upstream as `bananapi/bpi-r4-pro`.
+> **Note on the kernel pin.** This module builds nixpkgs' `linux_6_18` pinned
+> to a specific point release (see `linux.nix`, `patchBase`), because the
+> OpenWrt MT7988 networking delta in `patches/` is rebased onto that exact
+> kernel. It is deliberately NOT a tracking kernel: following nixpkgs' 6.18.x
+> bumps would rebase the patch set on every unrelated nixpkgs update. Moving
+> the pin forward is a single unit of work together with rebasing the patches.
 
 ## Hardware (4E variant)
 
