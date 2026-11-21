@@ -156,8 +156,8 @@ MT7988 net driver's clock/power blocks from being gated before it probes.
 
 Validated on the 4E board:
 
-- boot to NixOS through our own BL2 + FIP + U-Boot, serial console (`ttyS0`);
-  generations selectable from the systemd-boot menu on that console
+- boot to NixOS through our own BL2 + FIP + U-Boot from a **cold power-on**,
+  serial console (`ttyS0`)
 - internal-switch 1G jack, MxL86252 2.5G jacks, 10G SFP+ via the patched kernel
 - NVMe root (with `pci=pcie_bus_perf`)
 - warm reboot resets (watchdog `SWSYSRST_EN` before `SWRST`, `efi=no_runtime` so
@@ -165,6 +165,14 @@ Validated on the 4E board:
 
 Not yet validated — do not assume these work:
 
+- **Hot reboot.** Reset is proven (the board comes back to BL2 and re-enters the
+  boot chain), but the full *hot* path — BL2 -> BL31 -> U-Boot -> EFI -> NixOS
+  without an intervening power cycle — has not been validated end to end. Only
+  the cold power-on path above is proven; treat a hot reboot as unproven rather
+  than broken until it is tested.
+- **systemd-boot generation menu.** Selecting a generation interactively from
+  the systemd-boot menu on the serial console has not been exercised. The
+  default entry (boot the newest generation) is what has actually been booted.
 - **Poweroff.** Reset is proven; shutdown to a fully powered-off state is not.
   Treat it as unproven rather than broken until tested.
 - **Wi-Fi AP planes.** Bridging the MT7996 VAPs onto the VLAN plane bridges has
