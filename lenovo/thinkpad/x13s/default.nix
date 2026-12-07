@@ -51,9 +51,27 @@ in
       default = 20;
       description = ''
         How long to wait for the Bluetooth adapter to register with the
-        kernel mgmt layer before setting the MAC address. The X13s serdev
-        attach can race the unit start, so the wait is retried once after a
-        `hci_uart_qca` rebind; this is the budget for each of the two waits.
+        kernel mgmt layer before setting the MAC address. With
+        `bluetoothMACRebind` enabled this is the budget for each of the two
+        waits (before and after the rebind).
+      '';
+    };
+
+    bluetoothMACRebind = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Recover from the X13s serdev attach race by unbinding and rebinding
+        `hci_uart_qca` when no mgmt index appears within
+        `bluetoothMACWaitSeconds`.
+
+        Off by default because unbinding `qca_serdev` is not safe on every
+        kernel: on 6.18.x the remove path takes a kernel oops
+        (`qca_close` -> `debugfs_remove` -> `simple_recursive_removal`,
+        `down_write` with `preempt_count` 1), which kills the unit with
+        SIGSEGV and leaves the controller unbound for the rest of the boot.
+        Enabling this trades "the MAC could not be set this boot" for "try
+        to force the attach, possibly wedging the driver".
       '';
     };
 
@@ -132,11 +150,19 @@ in
           deadline=$((SECONDS + ${toString cfg.bluetoothMACWaitSeconds}))
           until $BT_MGMT info 2>/dev/null | grep -q '^Index list with [1-9]'; do
             if [ "$SECONDS" -ge "$deadline" ]; then
+              if [ "${if cfg.bluetoothMACRebind then "1" else "0"}" != "1" ]; then
+                # Not recovering: see `bluetoothMACRebind`. Report and fail,
+                # so bluetooth.service does not start against a missing
+                # adapter.
+                echo "Bluetooth adapter never registered; cannot set MAC." >&2
+                exit 1
+              fi
               # The controller did not register. On this board that is the
               # known serdev probe race: the QCA firmware is up but
               # hci_register_dev never ran, so no mgmt index exists and the
               # MAC cannot be set. Rebinding the serdev driver re-runs the
-              # attach and is harmless when it was not needed.
+              # attach -- but see `bluetoothMACRebind`: this is unsafe on
+              # kernels whose `qca_serdev_remove` path oopses (6.18.x).
               echo "No mgmt index after $SECONDS s; rebinding hci_uart_qca" >&2
               driver=/sys/bus/serial/drivers/hci_uart_qca
               if [ -w "$driver/bind" ]; then
