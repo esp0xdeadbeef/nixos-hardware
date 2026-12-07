@@ -94,10 +94,35 @@ Setting the MAC requires the controller to have registered with the kernel
 management layer (`hci_register_dev`). On this board the serdev attach can race
 the start of `bluetooth-x13s-mac.service`, leaving `hci0` present in sysfs but
 absent from `btmgmt info` (`Index list with 0 items`). The unit therefore waits
-for a management index to actually appear, and if none does within
-`hardware.lenovo.x13s.bluetoothMACWaitSeconds` (default `20`) it rebinds the
-`hci_uart_qca` serdev driver and waits once more before failing. Rebinding is a
-no-op on a boot where the controller registered normally.
+for a management index to actually appear, up to
+`hardware.lenovo.x13s.bluetoothMACWaitSeconds` (default `20`), and only then
+sets the address. If no index appears it fails, so `bluetooth.service` does not
+start against a missing adapter.
+
+### Rebinding the controller
+
+```nix
+hardware.lenovo.x13s.bluetoothMACRebind = true;
+```
+
+When enabled, a failed wait unbinds and rebinds the `hci_uart_qca` serdev
+driver once and waits again, which re-runs the attach. **Off by default**: it is
+not safe on every kernel. On 6.18.x the `qca_serdev_remove` path oopses:
+
+```
+qca_close+0x8c/0xd8 [hci_uart]
+  hci_uart_unregister_device+0x50/0xc0 [hci_uart]
+  ...
+  debugfs_remove+0x60/0x90
+  simple_recursive_removal+0x1c/0x30
+  down_write+0x30/0xa8
+note: bluetooth-x13s-[...] exited with preempt_count 1
+```
+
+The oops happens in the task that wrote `unbind`, so the unit dies with
+SIGSEGV, and the controller stays unbound for the rest of that boot. Enable
+this only on a kernel where a manual `unbind`/`bind` of
+`/sys/bus/serial/drivers/hci_uart_qca` is known to be clean.
 
 The unit is idempotent: `btmgmt public-addr` is a one-shot per power cycle and
 returns `Rejected` (0x0b) once an address is set, so the command is skipped when
