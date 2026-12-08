@@ -12,6 +12,9 @@
   swig,
   libuuid,
   buildPackages,
+  # Compile the boot command into U-Boot and remove the U-Boot environment and
+  # boot menu from the chain.  See ./default.nix's `directUefiBoot` option.
+  directUefi ? false,
   ...
 }:
 
@@ -30,7 +33,9 @@
 # Every MediaTek ARMv8 defconfig upstream sets `# CONFIG_EFI_LOADER is not
 # set`.  Nothing in the hardware requires that -- it is a space decision --
 # and enabling it is what lets the board boot a NixOS ESP with stock
-# systemd-boot instead of a hand-rolled FIT (see ./efi.nix).
+# systemd-boot instead of a hand-rolled FIT (see ./efi.nix).  With
+# `directUefi`, U-Boot also stops reading an environment and boots the ESP
+# outright.
 #
 # The FIT this replaces carried an ABSOLUTE `init=` pointing at a store path,
 # which pinned every reboot to whichever generation produced that FIT: a
@@ -40,8 +45,10 @@
 # failure outright.
 #
 # `bootstd` (extlinux + EFI loader) and the classic load commands are both
-# enabled on purpose, so a serial console can always reach a kernel by hand if
-# the ESP or the GPT is damaged.
+# enabled by default, so a serial console can always reach a kernel by hand if
+# the ESP or the GPT is damaged.  `directUefi` trims the boot methods down to
+# EFI only and compiles the boot command in, so there is no U-Boot environment
+# or boot menu left to configure.
 let
   # Layered on the board defconfig via `scripts/config` (the supported way --
   # it keeps Kconfig dependencies consistent), then normalised by olddefconfig.
@@ -106,7 +113,37 @@ let
     "CONFIG_CMD_PSTORE_PMSG_SIZE=0x2000"
   ];
 
-  # Renders the list above as `scripts/config` invocations.  `scripts/config`
+  # `directUefi` removes the last U-Boot boot state:
+  #
+  #   * the environment is not stored anywhere (`ENV_IS_NOWHERE`), so the
+  #     `ubootenv` partition and the ESP's `uEnv.txt` are not read;
+  #   * `bootcmd`/`bootdelay` are compiled into the binary from a default
+  #     environment text file;
+  #   * the U-Boot bootmenu and the non-EFI boot methods are compiled out, so
+  #     `bootflow scan` can only find an EFI application.
+  #
+  # The result is still U-Boot -- it is the UEFI firmware systemd-boot runs on
+  # -- but it has no boot configuration of its own.  `bootflow scan -lb`
+  # therefore goes straight to `EFI/BOOT/BOOTAA64.EFI` on the ESP.
+  directUefiConfig = [
+    "CONFIG_ENV_IS_NOWHERE=y"
+    "CONFIG_ENV_IS_IN_MMC=n"
+    "CONFIG_BOOTDELAY=0"
+    "CONFIG_CMD_BOOTMENU=n"
+    "CONFIG_BOOTSTD_DEFAULTS=n"
+    "CONFIG_BOOTSTD_MENU=n"
+    "CONFIG_BOOTMETH_EXTLINUX=n"
+    "CONFIG_BOOTMETH_SCRIPT=n"
+    "CONFIG_BOOTMETH_EFILOADER=y"
+  ];
+
+  # The default environment is compiled into U-Boot.  `bootflow scan -lb`
+  # scans the block devices and boots the first EFI application it finds; with
+  # the extlinux/script methods disabled, that is
+  # `EFI/BOOT/BOOTAA64.EFI` on the ESP (systemd-boot).
+  directEnvFile = "bpi-r4-pro-uefi.env";
+
+  # Renders the lists above as `scripts/config` invocations.  `scripts/config`
   # has a `#!/usr/bin/env bash` shebang and there is no /usr/bin/env in the
   # build sandbox, so it is always invoked through bash.
   configCommands = lib.concatMapStringsSep "\n" (
@@ -127,7 +164,7 @@ let
     "bash scripts/config --file .config ${verb} ${name}${
       lib.optionalString (verb == "--set-val") " ${value}"
     }"
-  ) efibootConfig;
+  ) (efibootConfig ++ lib.optionals directUefi directUefiConfig);
 
   # Host tools (fixdep, binman, mkimage) are compiled by U-Boot's Makefile and
   # executed immediately, so they need the NATIVE compiler and must link
@@ -174,6 +211,17 @@ stdenv.mkDerivation {
 
   configurePhase = ''
     runHook preConfigure
+    # The default environment text file is compiled into U-Boot.  Write it
+    # before `make` (the Makefile's defaultenv.h rule reads it) and point the
+    # board config at it below.  The file lives in the source root because
+    # frank-w's tree already carries `uEnv_r4.txt` there.
+    ${lib.optionalString directUefi ''
+      printf '%s\n' \
+        'bootcmd=bootflow scan -lb' \
+        'bootdelay=0' \
+        > ${directEnvFile}
+    ''}
+
     # U-Boot ships several `#!/usr/bin/env ...` helper scripts
     # (scripts/check-local-export, scripts/config, ...) and the build sandbox
     # has no /usr/bin/env.  Rewrite every shebang to a real interpreter once,
@@ -185,6 +233,9 @@ stdenv.mkDerivation {
 
     make $makeFlags ${hostArgs} mt7988a_bpir4pro_sd_defconfig
     ${configCommands}
+    ${lib.optionalString directUefi ''
+      bash scripts/config --file .config --set-str ENV_DEFAULT_ENV_TEXT_FILE "${directEnvFile}"
+    ''}
     make $makeFlags ${hostArgs} olddefconfig
 
     # Fail here rather than ship firmware that silently lost EFI support: the
@@ -194,6 +245,20 @@ stdenv.mkDerivation {
       grep -q "^$sym=y$" .config \
         || { echo "ERROR: $sym did not survive olddefconfig" >&2; exit 1; }
     done
+
+    ${lib.optionalString directUefi ''
+      # The direct path must not fall back to a U-Boot environment or menu.
+      for sym in CONFIG_ENV_IS_NOWHERE CONFIG_ENV_USE_DEFAULT_ENV_TEXT_FILE CONFIG_BOOTMETH_EFILOADER; do
+        grep -q "^$sym=y$" .config \
+          || { echo "ERROR: $sym did not survive olddefconfig" >&2; exit 1; }
+      done
+      grep -q '^CONFIG_ENV_DEFAULT_ENV_TEXT_FILE="${directEnvFile}"$' .config \
+        || { echo "ERROR: CONFIG_ENV_DEFAULT_ENV_TEXT_FILE did not survive olddefconfig" >&2; exit 1; }
+      for sym in CONFIG_CMD_BOOTMENU CONFIG_BOOTMETH_EXTLINUX CONFIG_BOOTMETH_SCRIPT; do
+        ! grep -q "^$sym=y$" .config \
+          || { echo "ERROR: $sym is still enabled in directUefi mode" >&2; exit 1; }
+      done
+    ''}
     runHook postConfigure
   '';
 
@@ -211,6 +276,9 @@ stdenv.mkDerivation {
     install -m644 u-boot.bin $out/u-boot.bin
     install -m644 u-boot.dtb $out/u-boot.dtb
     install -m644 .config $out/u-boot.config
+    ${lib.optionalString directUefi ''
+      install -m644 ${directEnvFile} $out/uboot-env.txt
+    ''}
     runHook postInstall
   '';
 

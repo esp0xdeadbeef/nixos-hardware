@@ -5,7 +5,16 @@
   ...
 }:
 
-# Boot NixOS through U-Boot's EFI loader and stock systemd-boot.
+# Boot NixOS through a UEFI firmware and stock systemd-boot.
+#
+# The firmware is selected by {option}`hardware.bananapi.bpi-r4-pro.firmware`:
+# U-Boot (the default, with `CONFIG_EFI_LOADER`) or the MT7988 EDK2 port.
+# systemd-boot is unchanged in both cases; it is the boot manager that reads
+# the generation entries.
+#
+# With {option}`hardware.bananapi.bpi-r4-pro.directUefiBoot`, U-Boot's
+# environment and boot menu are removed from the path: the boot command is
+# compiled into U-Boot, which hands off straight to the ESP.
 #
 # WHY THIS REPLACES THE FIT
 # -------------------------
@@ -31,10 +40,11 @@
 # boot` writes a new entry; the previous ones stay selectable; nothing needs to
 # be reflashed and no bootloader is owned by a stale image.
 #
-# There are no EFI variables on this board (U-Boot exposes none that persist
-# across a reflash, and the ESP is a fixed partition), so systemd-boot is
-# installed with --no-variables and the ESP is populated at IMAGE BUILD time
-# rather than by running `bootctl install` on the device.
+# There are no persistent EFI variables on this board (U-Boot keeps them in
+# RAM, and the EDK2 port uses `PcdEmuVariableNvModeEnable`; the ESP is a fixed
+# partition), so systemd-boot is installed with --no-variables and the ESP is
+# populated at IMAGE BUILD time rather than by running `bootctl install` on the
+# device.
 let
   cfg = config.hardware.bananapi.bpi-r4-pro;
 
@@ -47,11 +57,17 @@ in
     type = lib.types.bool;
     default = true;
     description = ''
-      Boot via U-Boot's EFI loader + systemd-boot on an ESP partition, instead
-      of the vendor U-Boot loading a raw FIT.
+      Boot via a UEFI firmware (U-Boot or EDK2) + systemd-boot on an ESP
+      partition, instead of a vendor firmware loading a raw FIT.
 
-      Requires {option}`hardware.bananapi.bpi-r4-pro.buildFirmware`, whose
-      U-Boot is the one built with `CONFIG_EFI_LOADER`.
+      Requires {option}`hardware.bananapi.bpi-r4-pro.buildFirmware`.  The
+      BL33 provider is selected by
+      {option}`hardware.bananapi.bpi-r4-pro.firmware`.
+
+      Set {option}`hardware.bananapi.bpi-r4-pro.directUefiBoot` to bypass the
+      U-Boot environment and boot menu entirely (U-Boot only): U-Boot then
+      goes straight to the ESP, with its boot command compiled into the
+      binary.
     '';
   };
 
@@ -61,8 +77,9 @@ in
         assertion = cfg.buildFirmware;
         message = ''
           hardware.bananapi.bpi-r4-pro.efiBoot needs buildFirmware: the EFI
-          loader lives in our own U-Boot build.  The vendor firmware has no
-          `bootefi`, so an ESP would be unbootable.
+          boot environment (EFI loader, boot manager, no persistent EFI
+          variables) is part of our own BL33 build.  The vendor firmware's
+          default environment boots a raw FIT, not the ESP.
         '';
       }
     ];
@@ -76,10 +93,11 @@ in
     # user who wants a different one may set it.  The spacemit/k3-pico-itx
     # profile, which is the closest precedent, uses mkDefault for all of these.
     boot.loader.systemd-boot.enable = lib.mkDefault true;
-    # No EFI variables on this board: U-Boot's EFI variable store is not
-    # persistent here, so bootctl must not try to write BootOrder/Boot####.
+    # No EFI variables on this board: U-Boot's variable store is in RAM and
+    # the EDK2 port uses `PcdEmuVariableNvModeEnable`, so bootctl must not try
+    # to write BootOrder/Boot####.
     boot.loader.efi.canTouchEfiVariables = lib.mkDefault false;
-    # The kernel + initrd live on the ESP so U-Boot's EFI loader can find them
+    # The kernel + initrd live on the ESP so the UEFI firmware can find them
     # without a Linux-visible root filesystem.  The ESP is a dedicated VFAT
     # partition created by ./sd-image.nix and mounted here; systemd-boot treats
     # this as efiSysMountPoint.

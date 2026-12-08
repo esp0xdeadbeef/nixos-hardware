@@ -26,57 +26,81 @@
 # bootargs is still written, deliberately: if bootstd ever falls back to a
 # manual `booti`/`bootm`, these are the parameters that make the kernel find the
 # root and the console.  They are NOT authoritative for a normal boot.
+#
+# With `hardware.bananapi.bpi-r4-pro.directUefiBoot = true`, U-Boot compiles its
+# boot command in and uses `CONFIG_ENV_IS_NOWHERE`; this environment is not read.
+# The file is still produced so image scripts that reserve/write the legacy
+# `ubootenv` partition keep working; it can be removed together with that
+# partition.
+#
+# With `hardware.bananapi.bpi-r4-pro.firmware = "edk2"` there is no U-Boot at
+# all, so this environment is meaningless.  The build attribute is still
+# produced as a valid legacy env for image-script compatibility; EDK2 never
+# reads it.
 let
   cfg = config.hardware.bananapi.bpi-r4-pro;
 
-  envText = pkgs.writeText "bpi-r4-pro-uboot-env.txt" ''
-    # Boot the ESP: U-Boot scans block devices for /EFI/BOOT/BOOTAA64.EFI,
-    # then systemd-boot shows the generation menu on the serial console.
-    bootcmd=bootflow scan -lb
+  envText =
+    if cfg.directUefiBoot then
+      pkgs.writeText "bpi-r4-pro-uboot-env-direct.txt" ''
+        # directUefiBoot: bootcmd/bootdelay are compiled into U-Boot and the
+        # environment is not stored.  U-Boot ignores this file.
+        bootcmd=bootflow scan -lb
+        bootdelay=0
+      ''
+    else
+      pkgs.writeText "bpi-r4-pro-uboot-env.txt" ''
+        # Boot the ESP: U-Boot scans block devices for /EFI/BOOT/BOOTAA64.EFI,
+        # then systemd-boot shows the generation menu on the serial console.
+        bootcmd=bootflow scan -lb
 
-    bootdelay=2
-    bootmenu_default=0
-    bootmenu_delay=2
-    bootmenu_title=BPI-R4 Pro NixOS
-    bootmenu_0=Boot NixOS from the ESP.=run bootcmd
-    bootmenu_1=U-Boot console.=exit
+        bootdelay=2
+        bootmenu_default=0
+        bootmenu_delay=2
+        bootmenu_title=BPI-R4 Pro NixOS
+        bootmenu_0=Boot NixOS from the ESP.=run bootcmd
+        bootmenu_1=U-Boot console.=exit
 
-    # Fallback parameters for a manual boot from the U-Boot console.  A normal
-    # boot gets its command line from the systemd-boot entry instead.
-    #
-    # init= is mandatory for NixOS's systemd initrd (initrd-find-nixos-closure
-    # resolves it inside /sysroot).  The stable profile symlink is used so it
-    # cannot go stale after an on-board rebuild.
-    # `root=fstab` (NOT root=PARTLABEL=...): fileSystems."/" already carries
-    # x-initrd.mount, so a root= device as well would make
-    # systemd-fstab-generator try to create sysroot.mount twice and bail out,
-    # leaving /persist (and the sops age key) unmounted in the initrd.
-    bootargs=${
-      lib.concatStringsSep " " (
-        [
-          "console=ttyS0,115200n1"
-          "pci=pcie_bus_perf"
-          "clk_ignore_unused"
-          "pd_ignore_unused"
-          "root=fstab"
-          "rootwait"
-          "rw"
-          "init=/nix/var/nix/profiles/system/init"
-        ]
-        ++ cfg.extraKernelParams
-      )
-    }
+        # Fallback parameters for a manual boot from the U-Boot console.  A
+        # normal boot gets its command line from the systemd-boot entry.
+        #
+        # init= is mandatory for NixOS's systemd initrd
+        # (initrd-find-nixos-closure resolves it inside /sysroot).  The stable
+        # profile symlink is used so it cannot go stale after an on-board
+        # rebuild.
+        # `root=fstab` (NOT root=PARTLABEL=...): fileSystems."/" already
+        # carries x-initrd.mount, so a root= device as well would make
+        # systemd-fstab-generator try to create sysroot.mount twice and bail
+        # out, leaving /persist (and the sops age key) unmounted in the initrd.
+        bootargs=${
+          lib.concatStringsSep " " (
+            [
+              "console=ttyS0,115200n1"
+              "pci=pcie_bus_perf"
+              "clk_ignore_unused"
+              "pd_ignore_unused"
+              "root=fstab"
+              "rootwait"
+              "rw"
+              "init=/nix/var/nix/profiles/system/init"
+            ]
+            ++ cfg.extraKernelParams
+          )
+        }
 
-    # Serial console must survive a bad env: these make `booti` usable by hand.
-    kernel_addr_r=0x46000000
-    fdt_addr_r=0x45f00000
-    ramdisk_addr_r=0x4a000000
-  '';
+        # Serial console must survive a bad env: these make `booti` usable by
+        # hand.
+        kernel_addr_r=0x46000000
+        fdt_addr_r=0x45f00000
+        ramdisk_addr_r=0x4a000000
+      '';
 in
 {
   config = lib.mkIf cfg.enable {
     # Redundant env: two 0x40000 copies, matching what U-Boot expects and what
-    # the `ubootenv` partition is sized for.
+    # the `ubootenv` partition is sized for.  For `firmware = "edk2"` this is
+    # still produced (with the same bootcmd) so image scripts that write the
+    # legacy partition keep working; EDK2 never reads it.
     system.build.bpiR4ProUbootEnv =
       pkgs.runCommand "bpi-r4-pro-uboot-env.bin"
         {

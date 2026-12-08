@@ -12,8 +12,9 @@
 # ---------------------
 #   MTK BootROM -> BL2 (raw SD sector 34, built by ./atf.nix)
 #     -> BL2 reads the GPT, finds the partition NAMED `fip`
-#     -> loads BL31 (EL3 monitor) + BL33 (U-Boot) out of that FIP
-#     -> U-Boot -> EFI/BOOT/BOOTAA64.EFI -> systemd-boot -> NixOS generations
+#     -> loads BL31 (EL3 monitor) + BL33 out of that FIP
+#     -> BL33 is either U-Boot (./uboot.nix) or EDK2 (./edk2.nix)
+#     -> EFI/BOOT/BOOTAA64.EFI -> systemd-boot -> NixOS generations
 #
 # The FIP is a flat container: a header plus BL31/BL33 entries carrying
 # offset+size+uuid.  It is assembled with ARM-TF's own `fiptool`, built from the
@@ -26,6 +27,14 @@
 # u-boot.fip the same way, with no signing step.
 let
   cfg = config.hardware.bananapi.bpi-r4-pro;
+
+  # BL33 is the UEFI firmware provider.  U-Boot and EDK2 both expose UEFI to
+  # systemd-boot; `firmware` selects which one goes into the FIP.
+  bl33 =
+    if cfg.firmware == "edk2" then
+      "${cfg.edk2Package}/BPI_R4_EFI.fd"
+    else
+      "${cfg.ubootPackage}/u-boot.bin";
 
   # `fiptool` is a HOST tool -- it runs on the build machine to assemble the
   # FIP and never on the board.  It must therefore be built with the NATIVE
@@ -75,11 +84,12 @@ in
         {
           nativeBuildInputs = [ fiptool ];
           bl31 = "${cfg.atfPackage}/bl31.bin";
-          bl33 = "${cfg.ubootPackage}/u-boot.bin";
+          inherit bl33;
         }
         ''
           # fiptool names the slots by their ARM-TF role, not by BL number:
-          # BL31 (EL3 monitor) is `--soc-fw`, BL33 (U-Boot) is `--nt-fw`.
+          # BL31 (EL3 monitor) is `--soc-fw`, BL33 (U-Boot or EDK2) is
+          # `--nt-fw`.
           fiptool create \
             --align 16 \
             --soc-fw "$bl31" \
@@ -96,7 +106,7 @@ in
             exit 1
           fi
           if ! fiptool info "$out" | grep -qi 'NT_FW\|BL33'; then
-            echo "ERROR: BL33 (U-Boot) missing from the FIP" >&2
+            echo "ERROR: BL33 (U-Boot or EDK2) missing from the FIP" >&2
             exit 1
           fi
         '';

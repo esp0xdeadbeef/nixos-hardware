@@ -15,25 +15,32 @@
 # a single 1G internal-switch jack, four 2.5G MxL86252 copper jacks, one 10G
 # SFP+ LAN, one 2.5G RJ45 / 10G SFP+ WAN combo.  See ./dtb for the port map.
 #
-# Boot chain (the board's stock OpenWrt U-Boot, read verbatim from the vendor
-# FIP blob):
+# Boot chain (with the module defaults: buildFirmware + efiBoot):
 #
 #   cold power-on
 #     -> MTK BootROM -> BL2 (SD sector 34)
 #     -> BL2 reads the GPT and loads the ARM-TF FIP from the partition NAMED
 #        "fip"  (if absent: "Partition 'fip' not found" -> "System halt!")
-#     -> BL31 + BL33/U-Boot
-#     -> bootcmd = run boot_sdmmc
-#        boot_sdmmc = run boot_production ; run boot_recovery
-#        boot_production = ... sdmmc_read_production && bootm $loadaddr#$bootconf#$bootconf_sd#$bootconf_extra
-#        sdmmc_read_production: `part start mmc 0 production`, read the FIT raw
-#          from offset 0 of that partition, `imszb` it, check size <= part_size
-#     -> NixOS
+#     -> BL31 + BL33/U-Boot (built with CONFIG_EFI_LOADER)
+#     -> U-Boot EFI loader -> EFI/BOOT/BOOTAA64.EFI on the ESP
+#     -> systemd-boot -> loader/entries/nixos-generation-<N>.conf -> NixOS
 #
-# NixOS does NOT own the bootloader on this board: no systemd-boot, no EFI (the
-# vendor U-Boot's default env contains no bootefi/BOOTAA64 path).  The FIT is
-# produced by ./fit.nix and written into the `production` partition by
-# ./sd-image.nix (or the fit-sync unit for upgrades).
+# The vendor OpenWrt boot chain is different: its default env runs
+# `run boot_sdmmc`, which reads a raw FIT out of the `production` partition.
+# The module no longer uses that path.
+#
+# directUefiBoot removes the U-Boot environment and boot menu from the chain:
+# the boot command is compiled into U-Boot, so U-Boot goes straight to the
+# ESP's systemd-boot.  U-Boot itself stays -- systemd-boot is a UEFI
+# application and needs a UEFI firmware underneath it.
+#
+# firmware = "edk2" replaces BL33 altogether with the MT7988 EDK2 port in
+# ./edk2.nix:
+#
+#   BL2 -> BL31 -> EDK2 (BL33) -> systemd-boot -> NixOS
+#
+# This is the true U-Boot-free chain; it needs hardware validation on the
+# BPI-R4 Pro 4E because the public EDK2 port is BPI-R4-specific.
 let
   cfg = config.hardware.bananapi.bpi-r4-pro;
 
@@ -58,9 +65,10 @@ in
       type = lib.types.listOf lib.types.str;
       default = [ ];
       description = ''
-        Extra kernel parameters appended to the board bootargs (both the FIT's
+        Extra kernel parameters appended to the board bootargs (the FIT's
         /chosen bootargs and the U-Boot env written into the `ubootenv`
-        partition).
+        partition).  With the EFI boot path the effective command line is the
+        one systemd-boot writes into each loader entry.
       '';
     };
 
@@ -75,17 +83,66 @@ in
       '';
     };
 
+    firmware = lib.mkOption {
+      type = lib.types.enum [
+        "uboot"
+        "edk2"
+      ];
+      default = "uboot";
+      description = ''
+        BL33 firmware to pack into the FIP.
+
+        - `uboot`: build U-Boot with `CONFIG_EFI_LOADER` (the default, and the
+          path validated on the BPI-R4 Pro 4E so far).
+        - `edk2`: build the MT7988 EDK2 port from ./edk2.nix and use it as
+          BL33.  This removes U-Boot entirely; systemd-boot runs on EDK2.
+
+        Both require {option}`buildFirmware` and {option}`efiBoot`.
+      '';
+    };
+
     buildFirmware = lib.mkOption {
       type = lib.types.bool;
       default = true;
       description = ''
-        Build the board's own BL2 and FIP (BL31 + U-Boot) instead of relying on
-        the signed vendor OpenWrt firmware.  Enables an EFI boot chain: U-Boot
-        with `CONFIG_EFI_LOADER`, then stock systemd-boot on an ESP.
+        Build the board's own BL2 and FIP (BL31 + the selected BL33) instead of
+        relying on the signed vendor OpenWrt firmware.  Enables an EFI boot
+        chain: BL33 provides UEFI, then stock systemd-boot runs on the ESP.
 
-        The vendor firmware could only `bootm` a raw FIT, which forced an
-        absolute `init=` into the image and made switching NixOS generations
-        impossible -- a rebuilt profile was ignored until the FIT was reflashed.
+        The vendor firmware's default environment boots a raw FIT from the
+        `production` partition, which forced an absolute `init=` into the image
+        and made switching NixOS generations impossible -- a rebuilt profile
+        was ignored until the FIT was reflashed.
+      '';
+    };
+
+    directUefiBoot = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Boot the ESP's UEFI application directly, with no U-Boot environment
+        partition and no U-Boot boot menu.
+
+        The generated U-Boot compiles in `bootcmd=bootflow scan -lb` and
+        `bootdelay=0`, disables the U-Boot `bootmenu`, and removes the
+        extlinux/script boot methods, so the only thing U-Boot does is hand
+        off to `EFI/BOOT/BOOTAA64.EFI` (systemd-boot) on the ESP.  The
+        `ubootenv` partition and the ESP's `uEnv.txt` are not read.
+
+        This is still U-Boot: systemd-boot is a UEFI application, so a UEFI
+        firmware must exist underneath it.  U-Boot is that firmware and remains
+        BL33 in the FIP.
+
+        Removing the U-Boot binary entirely is done by the separate
+        {option}`firmware = "edk2"` option, which replaces BL33 with the
+        public MT7988 EDK2 port (see ./edk2.nix and
+        <https://github.com/c-po/bpi-r4-edk2>, branch `master`).  That port
+        embeds the board DTB; its MAC/EEPROM handling is BPI-R4-specific and
+        still needs validation on the BPI-R4 Pro 4E.
+
+        Requires {option}`buildFirmware`, {option}`firmware = "uboot"` and the
+        default {option}`ubootPackage`.  If {option}`ubootPackage` is
+        overridden, build it with `directUefi = true`.
       '';
     };
 
@@ -107,13 +164,31 @@ in
 
     ubootPackage = lib.mkOption {
       type = lib.types.package;
-      default = pkgsCross.callPackage ./uboot.nix { };
+      default = pkgsCross.callPackage ./uboot.nix {
+        directUefi = cfg.directUefiBoot;
+      };
       defaultText = lib.literalMD "the board's pinned U-Boot derivation";
       description = ''
         The U-Boot (BL33) build.  Must be built for aarch64 with
         `CONFIG_EFI_LOADER` enabled, see ./uboot.nix.
       '';
     };
+
+    edk2Package = lib.mkOption {
+      type = lib.types.package;
+      default = pkgsCross.callPackage ./edk2.nix {
+        dtb = "${config.hardware.deviceTree.dtbSource}/${config.hardware.deviceTree.name}";
+      };
+      defaultText = lib.literalMD "the board's pinned EDK2 MT7988 build";
+      description = ''
+        The EDK2 (BL33) build used when {option}`firmware = "edk2"`.  The
+        default packages the public MT7988 EDK2 port and embeds the board DTB
+        from {option}`hardware.deviceTree`.
+      '';
+    };
+
+    # The default EDK2 package embeds the board DTB, so device-tree generation
+    # must stay enabled.
 
     kernel = {
       expectedPatchBase = lib.mkOption {
@@ -160,6 +235,37 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !cfg.directUefiBoot || (cfg.firmware == "uboot" && cfg.buildFirmware);
+        message = ''
+          hardware.bananapi.bpi-r4-pro.directUefiBoot is a U-Boot option: it
+          needs firmware = "uboot" and buildFirmware = true.
+        '';
+      }
+      {
+        assertion = !cfg.directUefiBoot || cfg.efiBoot;
+        message = ''
+          hardware.bananapi.bpi-r4-pro.directUefiBoot needs efiBoot: it hands
+          off to systemd-boot on the ESP.
+        '';
+      }
+      {
+        assertion = cfg.firmware != "edk2" || (cfg.buildFirmware && cfg.efiBoot);
+        message = ''
+          hardware.bananapi.bpi-r4-pro.firmware = "edk2" needs buildFirmware =
+          true and efiBoot = true.
+        '';
+      }
+      {
+        assertion = cfg.firmware != "edk2" || config.hardware.deviceTree.enable;
+        message = ''
+          hardware.bananapi.bpi-r4-pro.firmware = "edk2" embeds the board DTB
+          from hardware.deviceTree; enable it or override edk2Package.
+        '';
+      }
+    ];
+
     # --- device tree ----------------------------------------------------
     # We ship a SELF-CONTAINED board DTS and compile it directly with dtc,
     # instead of building it from the kernel source.  Two reasons:

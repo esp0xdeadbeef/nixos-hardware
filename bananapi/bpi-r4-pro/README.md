@@ -26,7 +26,7 @@ board, built around the MediaTek MT7988A SoC (4× Cortex-A73, aarch64).
 | Network | 1× 1G RJ45 (internal switch port 0), 4× 2.5G RJ45 (MxL86252), 1× 10G SFP+ LAN, 1× 2.5G RJ45 / 10G SFP+ WAN combo |
 | Wi-Fi | MT7996 (optional, host AP) |
 | Storage | microSD (boot chain), optional NVMe (root) |
-| Firmware | built from source: BL2 + ARM-TF FIP + U-Boot with `CONFIG_EFI_LOADER` |
+| Firmware | built from source: BL2 + ARM-TF FIP + selectable BL33 (U-Boot with `CONFIG_EFI_LOADER`, or the MT7988 EDK2 port) |
 
 ## Why a patched kernel
 
@@ -58,6 +58,18 @@ compiles it with `dtc` instead of building it from the kernel source.
   hardware.bananapi.bpi-r4-pro.enable = true;
   # NixOS owns the bootloader: ./efi.nix installs systemd-boot (with
   # --no-variables) and keeps 20 generations selectable on the serial console.
+
+  # U-Boot only: compile the boot command into U-Boot and remove the U-Boot
+  # environment/boot menu from the path.  U-Boot then goes straight to the ESP.
+  # With this, the uboot-env.nix import above is no longer needed.
+  # hardware.bananapi.bpi-r4-pro.directUefiBoot = true;
+
+  # Or remove U-Boot entirely: BL33 becomes the MT7988 EDK2 port, and
+  # systemd-boot runs directly on EDK2.  The ESP and systemd-boot entries are
+  # unchanged.  Keep the uboot-env.nix import only if your image script still
+  # writes the legacy ubootenv partition (it is ignored by EDK2); otherwise it
+  # can be dropped.  Do not combine this with directUefiBoot.
+  # hardware.bananapi.bpi-r4-pro.firmware = "edk2";
 }
 ```
 
@@ -67,15 +79,26 @@ The module exposes:
   mandatory switch).
 - `hardware.bananapi.bpi-r4-pro.extraKernelParams` — extra kernel parameters
   appended to the board bootargs.
-- `hardware.bananapi.bpi-r4-pro.efiBoot` (default `true`) — boot via U-Boot's
-  EFI loader + systemd-boot on an ESP. Setting it `false` is only meaningful
-  with `buildFirmware = false`; see the assertion in `./efi.nix`.
+- `hardware.bananapi.bpi-r4-pro.efiBoot` (default `true`) — boot via a UEFI
+  firmware (U-Boot or EDK2) + systemd-boot on an ESP. Setting it `false` is
+  only meaningful with `buildFirmware = false`; see the assertion in
+  `./efi.nix`.
+- `hardware.bananapi.bpi-r4-pro.firmware` (default `"uboot"`) — select the
+  BL33/UEFI provider: `"uboot"` (validated on the 4E) or `"edk2"` (the true
+  U-Boot-free chain; hardware validation pending on the 4E).
+- `hardware.bananapi.bpi-r4-pro.edk2Package` — override the EDK2 derivation
+  used by `firmware = "edk2"`; the default embeds the board DTB.
+- `hardware.bananapi.bpi-r4-pro.directUefiBoot` (default `false`) — compile
+  `bootcmd=bootflow scan -lb` into U-Boot and remove the U-Boot environment and
+  boot menu from the path.  The `ubootenv` partition and the ESP's `uEnv.txt`
+  are no longer read.  Requires `buildFirmware`, `efiBoot` and
+  `firmware = "uboot"`.
 - `hardware.bananapi.bpi-r4-pro.buildFirmware` (default `true`) — build BL2 and
   the FIP from source instead of using the signed vendor OpenWrt firmware.
-  Required by `efiBoot`: the vendor U-Boot has no `bootefi`, so an ESP would be
-  unbootable.
-- `hardware.bananapi.bpi-r4-pro.atfPackage` / `ubootPackage` — override the ATF
-  and U-Boot derivations.
+  Required by `efiBoot`: the EFI boot environment is part of our own BL33
+  build; the vendor firmware's default environment boots a raw FIT.
+- `hardware.bananapi.bpi-r4-pro.atfPackage` / `ubootPackage` / `edk2Package` —
+  override the ATF, U-Boot and EDK2 derivations.
 - `hardware.bananapi.bpi-r4-pro.kernelCheck` (default `true`) — build-time
   guard that fails if the kernel loses the MT7988 ethernet + DSA drivers.
 
@@ -97,8 +120,11 @@ cold power-on (or a reset, which re-enters at BL2)
   -> MTK BootROM -> BL2 (SD sector 34, raw — not a partition)
   -> BL2 reads the GPT and loads the ARM-TF FIP from the partition NAMED "fip"
      (if absent: "Partition 'fip' not found" -> "System halt!")
-  -> BL31 + BL33 / our U-Boot (CONFIG_EFI_LOADER)
-  -> bootcmd = run bootflow scan -lb   (U-Boot EFI boot manager)
+  -> BL31 + BL33
+     [firmware = "uboot": our U-Boot with CONFIG_EFI_LOADER]
+     [firmware = "edk2":  the MT7988 EDK2 port, no U-Boot]
+  -> UEFI boot manager / BDS
+     [directUefiBoot: U-Boot's bootcmd is compiled in; no env/boot menu]
   -> EFI/BOOT/BOOTAA64.EFI on the ESP -> systemd-boot
   -> loader/entries/nixos-generation-<N>.conf  (each carries its own init=)
   -> NixOS (console ttyS0)
@@ -125,6 +151,80 @@ fresh card is self-sufficient — no "flash a stock OpenWrt card first" step.
 Signing is deliberately off: `TRUSTED_BOARD_BOOT` gates only verification of the
 FIP and retail boards ship with eFuses unblown, so BL2 loads an unsigned FIP.
 
+### Direct UEFI boot (no U-Boot environment)
+
+By default the U-Boot environment supplies `bootcmd=bootflow scan -lb`.  That
+environment is either the raw `ubootenv` partition (our U-Boot) or `uEnv.txt`
+on the ESP (the vendor U-Boot).  Set
+
+```nix
+hardware.bananapi.bpi-r4-pro.directUefiBoot = true;
+```
+
+to compile that command into U-Boot instead.  The generated U-Boot uses
+`CONFIG_ENV_IS_NOWHERE`, `bootdelay=0`, disables the U-Boot bootmenu and the
+extlinux/script boot methods, and keeps only the EFI boot method.  The chain
+becomes:
+
+```
+BL2 -> BL31 -> U-Boot (UEFI firmware, no environment) -> systemd-boot -> NixOS
+```
+
+The `ubootenv` partition and the ESP's `uEnv.txt` are not read; they can be
+dropped from the image layout, and leaving them in place is harmless.
+
+This still does not remove U-Boot.  systemd-boot is a UEFI application, so a
+UEFI firmware must exist underneath it; on this board that firmware is U-Boot
+(BL33 in the FIP).
+
+### True U-Boot-free boot: the EDK2 port
+
+There **is** a public EDK2 port for MT7988, just not in Tianocore's upstream
+tree:
+
+- Repository: <https://github.com/c-po/bpi-r4-edk2>
+- The code is on branch **`master`**; `main` only contains the licence.
+- `edk2/bpi-r4-platform/Platform/BananaPi/BpiR4` is the platform, and
+  `edk2/bpi-r4-platform/Silicon/MediaTek/MT7988Pkg` contains `MtkMsdcDxe`
+  (SD/eMMC), `MtkXhciDxe` (USB), the boot-medium detection and the I2C/EEPROM
+  MAC code.
+- It builds a 1.5 MiB FD at `0x41E00000`, exactly the `BL33_BASE` used by the
+  MT7988 ATF, and wraps it in the FIP as `--nt-fw`.
+- Its BDS boots `EFI/BOOT/BOOTAA64.EFI`; the repo uses GRUB there, but
+  systemd-boot is the same kind of UEFI application.
+
+The chain becomes:
+
+```
+BL2 -> BL31 -> EDK2 (BL33) -> EFI/BOOT/BOOTAA64.EFI (systemd-boot) -> NixOS
+```
+
+That is the same shape as the Lenovo X13s: a real UEFI firmware underneath
+systemd-boot.  The difference is that the X13s gets its firmware from Lenovo,
+while this board needs the EDK2 port in the FIP.
+
+Caveats: the port targets the BPI-R4, not the BPI-R4 Pro 4E.  The module
+embeds the Pro 4E DTB from `hardware.deviceTree`, but the EDK2 MAC/EEPROM port
+table is still BPI-R4-specific and may log errors or leave the MACs to the OS.
+Its variable store is emulated in RAM (`PcdEmuVariableNvModeEnable = TRUE`), so
+`bootctl --no-variables` remains appropriate until an NVRAM backend is added.
+
+`fip.nix` is BL33-agnostic: it takes the `--nt-fw` payload, so the EDK2 FD
+replaces `u-boot.bin` without changing the BL2/BL31 side.  The module exposes
+this as:
+
+```nix
+hardware.bananapi.bpi-r4-pro.firmware = "edk2";
+```
+
+The EDK2 package in `./edk2.nix` embeds the board DTB from
+`hardware.deviceTree`.  `directUefiBoot` remains the U-Boot-only shortcut.
+
+Hardware status: the EDK2 FD builds in Nix at 0x41E00000 and fits the FIP, but
+it has **not** been booted on the BPI-R4 Pro 4E yet.  The public port was
+developed on the BPI-R4; validate the Pro 4E DTB, the MAC/EEPROM paths and
+the SD/eMMC detection before relying on it.
+
 ### Why EFI and not a FIT
 
 The board used to boot a raw FIT out of a `production` partition. A FIT carries
@@ -143,8 +243,9 @@ image concern.
 
 ## `init=` and `root=`
 
-Two details are load-bearing on this board and are already handled by
-`uboot-env.nix`:
+Two details are load-bearing on this board and are already handled by the
+systemd-boot entries (and, when U-Boot is the BL33, by `uboot-env.nix`'s
+fallback command line):
 
 - `init=/nix/var/nix/profiles/system/init` is **mandatory** — NixOS's systemd
   initrd discovers the system closure only from `init=` on the kernel command
@@ -181,6 +282,9 @@ Not yet validated — do not assume these work:
 
 - **Poweroff.** Reset is proven; shutdown to a fully powered-off state is not.
   Treat it as unproven rather than broken until tested.
+- **EDK2 BL33.** The FD builds and packs into the FIP, but it has not been
+  booted on the BPI-R4 Pro 4E.  The port was developed on the BPI-R4; its
+  MAC/EEPROM fixups and port table may not match the 4E.
 
 Known issues:
 
